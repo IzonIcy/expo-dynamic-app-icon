@@ -100,10 +100,6 @@ jobs:
         working-directory: example
         run: npx expo prebuild --platform android --no-install
 
-      - name: Gradle projects
-        working-directory: example/android
-        run: ./gradlew projects --console=plain
-
       - name: Kotlin unit tests and debug build
         working-directory: example/android
         run: >-
@@ -111,6 +107,15 @@ jobs:
           -PreactNativeArchitectures=x86_64
           :howincodes-expo-dynamic-app-icon:testDebugUnitTest
           :app:assembleDebug
+
+      - name: Check that the unit tests ran
+        run: |
+          RESULTS=android/build/test-results/testDebugUnitTest
+          ls "$RESULTS"/*.xml
+          COUNT=$(cat "$RESULTS"/*.xml | grep -o '<testcase ' | wc -l)
+          echo "Kotlin unit tests run: $COUNT"
+          test "$COUNT" -gt 0
+          ! grep -l '<failure' "$RESULTS"/*.xml
 
       - name: Upload test reports
         if: failure()
