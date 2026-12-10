@@ -1,0 +1,155 @@
+name: iOS
+
+# Prebuilds the example app and compiles it for the iOS simulator. macOS
+# minutes are expensive, so PRs only run this when native or plugin code,
+# the example, dependencies or this workflow change.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - "ios/**"
+      - "plugin/**"
+      - "example/**"
+      - "package.json"
+      - "package-lock.json"
+      - "expo-module.config.json"
+      - ".github/workflows/ios.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ios:
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      CI: "1"
+      EXPO_NONINTERACTIVE: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select the newest Xcode
+        run: |
+          ls /Applications | grep -E '^Xcode' || true
+          XCODE=$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)
+          sudo xcode-select -s "$XCODE/Contents/Developer"
+          xcodebuild -version
+          VERSION=$(xcodebuild -version | awk 'NR==1 {print $2}')
+          # Icon Composer .icon alternates need Xcode 26.4 or newer.
+          if [ "$(printf '%s\n' "26.4" "$VERSION" | sort -V | head -1)" = "26.4" ]; then
+            echo "GLASS_ICONS=1" >> "$GITHUB_ENV"
+          else
+            echo "::warning::Xcode $VERSION is older than 26.4: the .icon (Liquid Glass) alternates are removed from the example for this build."
+            echo "GLASS_ICONS=0" >> "$GITHUB_ENV"
+          fi
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            example/package.json
+
+      - name: Install and build the library
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+          npm run build:plugin
+
+      - name: Install the example
+        working-directory: example
+        run: npm install --no-audit --no-fund
+
+      - name: Drop .icon alternates (old Xcode only)
+        if: env.GLASS_ICONS == '0'
+        working-directory: example
+        run: |
+          node -e '
+            const fs = require("fs");
+            const app = JSON.parse(fs.readFileSync("app.json", "utf8"));
+            for (const p of app.expo.plugins) {
+              if (!Array.isArray(p) || !p[1] || !p[1].icons) continue;
+              for (const [name, entry] of Object.entries(p[1].icons)) {
+                const ios = entry && entry.ios;
+                const path = typeof ios === "string" ? ios : ios && ios.icon;
+                if (typeof path === "string" && /\.icon\/?$/.test(path)) {
+                  console.log("removing", name);
+                  delete p[1].icons[name];
+                }
+              }
+            }
+            fs.writeFileSync("app.json", JSON.stringify(app, null, 2));
+          '
+
+      - name: Prebuild iOS
+        working-directory: example
+        run: npx expo prebuild --platform ios --no-install
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/CocoaPods
+          key: pods-${{ runner.os }}-${{ hashFiles('example/package.json', 'package-lock.json', 'ios/*.podspec') }}
+          restore-keys: pods-${{ runner.os }}-
+
+      - name: Pod install
+        working-directory: example/ios
+        run: pod install
+
+      - name: Build for the simulator
+        working-directory: example/ios
+        run: |
+          WORKSPACE=$(ls -d *.xcworkspace | head -1)
+          SCHEME="${WORKSPACE%.xcworkspace}"
+          mkdir -p build
+          set +e
+          xcodebuild build \
+            -workspace "$WORKSPACE" \
+            -scheme "$SCHEME" \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination "generic/platform=iOS Simulator" \
+            -derivedDataPath build/DerivedData \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGNING_ALLOWED=NO \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            > build/xcodebuild.log 2>&1
+          STATUS=$?
+          set -e
+          grep -E 'error:|\*\* BUILD' build/xcodebuild.log | tail -50 || true
+          if [ "$STATUS" -ne 0 ]; then tail -n 60 build/xcodebuild.log; fi
+          exit "$STATUS"
+
+      - name: Check the alternate icons in the built app
+        working-directory: example/ios
+        run: |
+          APP=$(ls -d build/DerivedData/Build/Products/Debug-iphonesimulator/*.app | head -1)
+          echo "App: $APP"
+          plutil -extract CFBundleIcons.CFBundleAlternateIcons json -o - "$APP/Info.plist" | tee /tmp/alternates.json
+          test -f "$APP/Assets.car"
+          node -e '
+            const alt = JSON.parse(require("fs").readFileSync("/tmp/alternates.json", "utf8"));
+            const app = JSON.parse(require("fs").readFileSync("../app.json", "utf8"));
+            const plugin = app.expo.plugins.find((p) => Array.isArray(p) && p[1] && p[1].icons);
+            const expected = Object.entries(plugin[1].icons).filter(([, e]) => e.ios).map(([n]) => n);
+            const names = Object.values(alt).map((v) => v.CFBundleIconName);
+            console.log("Info.plist alternates:", names.join(", "));
+            if (Object.keys(alt).length < expected.length) {
+              console.error("Expected at least " + expected.length + " iOS alternates (" + expected.join(", ") + ")");
+              process.exit(1);
+            }
+          '
+
+      - name: Upload build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-build-log
+          path: example/ios/build/xcodebuild.log
+          if-no-files-found: ignore
