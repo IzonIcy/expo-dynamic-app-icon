@@ -4,13 +4,14 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   check:
@@ -23,9 +24,9 @@ jobs:
       CI: "1"
       EXPO_NONINTERACTIVE: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node }}
           cache: npm
@@ -54,3 +55,74 @@ jobs:
 
       - name: Check package contents
         run: npm run check:pack
+
+  android:
+    # Prebuilds the example app, runs the library's Kotlin unit tests and
+    # compiles a debug APK, so native Android breakage fails the PR.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CI: "1"
+      EXPO_NONINTERACTIVE: "1"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            example/package.json
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v6
+
+      - name: Install and build the library
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+          npm run build:plugin
+
+      - name: Install the example
+        working-directory: example
+        run: npm install --no-audit --no-fund
+
+      - name: Typecheck the example
+        working-directory: example
+        run: npx tsc --noEmit
+
+      - name: Prebuild Android
+        working-directory: example
+        run: npx expo prebuild --platform android --no-install
+
+      - name: Kotlin unit tests and debug build
+        working-directory: example/android
+        run: >-
+          ./gradlew --console=plain
+          -PreactNativeArchitectures=x86_64
+          :howincodes-expo-dynamic-app-icon:testDebugUnitTest
+          :app:assembleDebug
+
+      - name: Check that the unit tests ran
+        run: |
+          RESULTS=android/build/test-results/testDebugUnitTest
+          ls "$RESULTS"/*.xml
+          COUNT=$(cat "$RESULTS"/*.xml | grep -o '<testcase ' | wc -l)
+          echo "Kotlin unit tests run: $COUNT"
+          test "$COUNT" -gt 0
+          ! grep -l '<failure' "$RESULTS"/*.xml
+
+      - name: Upload test reports
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-test-reports
+          path: |
+            android/build/reports
+            android/build/test-results
+          if-no-files-found: ignore
